@@ -55,7 +55,7 @@ Other tables: `wiki_pages` (compiled knowledge layer: slug `name`, `title`, `sum
 
 `/mcp?profile=lite` serves a seven-tool subset (`LITE_TOOLS` in `src/tools.ts`) for small local models; webTerminal's Brain session uses it.
 
-HTTP endpoints besides `/mcp`: `/health` (watchdog), `/stats.json` (HA REST sensor), `POST /capture` (HA automations), `POST /jobs/consolidate` (nightly HA automation), `/` (ingress dashboard, only served to the supervisor ingress proxy at 172.30.32.2), and the **LLM-agnostic REST API** under `/api/*` (mirrors all MCP tools; OpenAPI 3.1 spec at `/openapi.json`) — `src/rest.ts`.
+HTTP endpoints besides `/mcp`: `/health` (watchdog), `/stats.json` (HA REST sensor), `POST /capture` (HA automations), `POST /jobs/consolidate` (nightly HA automation), `/` (ingress dashboard, only served to the supervisor ingress proxy at 172.30.32.2), and the **LLM-agnostic REST API** under `/api/*` (mirrors all MCP tools; OpenAPI 3.1 spec at `/openapi.json`) — `src/rest.ts`. v1.4.0 also exposes compact graph projection, direct thought reads, and scoped Markdown document-mirror ingestion/deletion for webTerminal cockpit (`src/graphrest.ts`). Document identity is metadata-only; no schema migration was needed.
 
 ## Key Design Requirements
 
