@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.4.0
+
+### Added
+
+- **Cockpit graph API.** `GET /api/graph` returns a compact node/edge projection over wiki pages and current thoughts: ids, titles, kinds, categories, dates, degrees and provenance/wikilink edges. It deliberately does not return content bodies; clients fetch one item at a time. Added for webTerminal's tailnet-only 3D brain view.
+- **Direct thought read.** `GET /api/thoughts/{id}` returns one thought with metadata and supersession state.
+- **Document mirror ingestion.** `POST /api/ingest/document` ingests or replaces a Markdown document keyed by `source` + `document_path`, and `POST /api/ingest/document/delete` removes that mirror after the source file is deleted or renamed. This is scoped to mirrored documents and does not change ordinary captures. Replacement removes stale chunks for the same document only after the replacement chunks have been written.
+
+### Notes
+
+- No schema migration is required; document identity is stored in existing metadata JSONB.
+- OpenAPI `/openapi.json` now describes the new read, graph and ingestion endpoints.
+
+
 ## 1.3.0
 
 **Requires OpenBrain Database add-on 1.2.0** (migration 003). Update the database add-on first. If this add-on starts before the database is updated it logs `WARN: database schema is behind` and waits up to 5 minutes, then exits so the Supervisor restarts it.

@@ -11,6 +11,7 @@ import { findConflicts, listConflicts, resolveConflict } from "./conflicts.ts";
 import { addEvalCase, deleteEvalCase, listEvalCases, runEval } from "./evals.ts";
 import { logOp, withConn } from "./db.ts";
 import { audit, consolidate, deletePage, getIndex, pageProvenance, readPage, slugify, writePage } from "./wiki.ts";
+import { mountGraphRest } from "./graphrest.ts";
 
 // deno-lint-ignore no-explicit-any
 export function mountRest(app: Hono<any>): void {
@@ -19,6 +20,7 @@ export function mountRest(app: Hono<any>): void {
     if (!(await checkAccessKey(key))) return c.json({ error: "unauthorized" }, 401);
     await next();
   });
+  mountGraphRest(app);
 
   // ── Thoughts ────────────────────────────────────────────────────────────────
 
@@ -351,6 +353,12 @@ function openapiSpec(): Record<string, unknown> {
         },
       },
       "/api/thoughts/{id}": {
+        get: {
+          operationId: "readThought",
+          summary: "Read one thought by id, including metadata and supersession state",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: ok("The thought"),
+        },
         delete: {
           operationId: "deleteThought",
           summary: "Permanently delete a thought",
@@ -360,6 +368,36 @@ function openapiSpec(): Record<string, unknown> {
       },
       "/api/stats": {
         get: { operationId: "brainStats", summary: "Counts and distributions", responses: ok("Stats") },
+      },
+      "/api/graph": {
+        get: {
+          operationId: "brainGraph",
+          summary: "Compact graph projection for cockpit visualization; no content bodies",
+          parameters: [
+            { name: "kind", in: "query", schema: { type: "string", enum: ["all", "wiki", "thoughts"], default: "all" } },
+            { name: "limit", in: "query", schema: { type: "integer", default: 3000, maximum: 5000 } },
+          ],
+          responses: ok("Nodes and edges"),
+        },
+      },
+      "/api/ingest/document": {
+        post: {
+          operationId: "ingestDocument",
+          summary: "Ingest or replace one source document mirror, chunked automatically",
+          requestBody: jsonBody({
+            path: { type: "string" }, content: { type: "string" }, source: { type: "string" },
+            title: { type: "string" }, modified_at: { type: "string" },
+          }, ["path", "content"]),
+          responses: ok("Stored chunk ids and removed stale chunk count"),
+        },
+      },
+      "/api/ingest/document/delete": {
+        post: {
+          operationId: "deleteIngestedDocument",
+          summary: "Delete one source document mirror after its source file was deleted or renamed",
+          requestBody: jsonBody({ path: { type: "string" }, source: { type: "string" } }, ["path"]),
+          responses: ok("Deleted chunk count"),
+        },
       },
       "/api/wiki": {
         get: {

@@ -40,7 +40,11 @@ export interface CaptureResult {
   pendingMetadata: boolean;
 }
 
-export async function captureThought(content: string, source: string): Promise<CaptureResult> {
+export async function captureThought(
+  content: string,
+  source: string,
+  extraMetadata: Record<string, unknown> = {},
+): Promise<CaptureResult> {
   const chunks = chunkMarkdown(content);
   const docFp = chunks.length > 1 ? await fingerprint(content) : null;
 
@@ -69,9 +73,16 @@ export async function captureThought(content: string, source: string): Promise<C
       ...(meta === null ? { pending_metadata: true } : {}),
       ...(chunk.context ? { embed_context: chunk.context } : {}),
       ...(docFp ? { doc_fingerprint: docFp, chunk_index: i, chunk_count: chunks.length } : {}),
+      ...extraMetadata,
     };
 
-    const fp = await fingerprint(chunk.text);
+    // Document mirrors are keyed by their document path as well as chunk
+    // text. Without the namespace, repeated boilerplate chunks in two mirrored
+    // files would share one global content fingerprint, causing the second
+    // file's metadata to overwrite the first file's ownership. Ordinary
+    // captures keep the original content-only dedup behavior.
+    const docPath = typeof extraMetadata.document_path === "string" ? extraMetadata.document_path : "";
+    const fp = await fingerprint(docPath ? `document:${docPath}\0${chunk.text}` : chunk.text);
     const id = await withConn(async (c) => {
       const r = await c.queryObject<{ id: string }>(
         `SELECT (upsert_thought($1::text, $2::vector(768), $3::jsonb, $4::text, $5::text)).id`,
