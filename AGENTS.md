@@ -1,110 +1,289 @@
-# CLAUDE.md
+# AGENTS.md — openBrain
 
-This file provides guidance to agents when working with code in this repository. It is a generated mirror of `CLAUDE.md`; edit that file and copy it here.
+This is the authoritative project and agent-instruction file for this repository. `CLAUDE.md` is only a compatibility pointer. Read this file before changing code, schema, add-on config, or documentation.
 
-## Project Overview
+## Project overview
 
-**openBrain** is a sovereign, local-first knowledge infrastructure system — a private vector database with an MCP (Model Context Protocol) server for personal AI memory. It is built on top of [Nate B. Jones' OB1 project](https://github.com/NateBJones-Projects/OB1) with modifications documented in `openBrainDesign.md`.
+**openBrain** is a sovereign, local-first personal memory system: a private PostgreSQL/pgvector knowledge store plus a Deno/TypeScript MCP and REST server. It is designed for one owner's personal AI memory, not as a multi-user SaaS product.
 
-The implementation is two custom private HAOS add-ons in this repo:
-- `openbrain-postgres/` — PostgreSQL + pgvector add-on
-- `openbrain-mcp/` — Deno/TypeScript MCP server add-on
-- `repository.yaml` — identifies this repo as a HAOS add-on repository
+The implementation is two custom HAOS add-ons in this repository:
 
-## Two-Node Architecture
+| Add-on | Current version | Purpose |
+|---|---:|---|
+| `openbrain-postgres/` | `1.2.0` | PostgreSQL 16 + pgvector, schema migrations, backup hook; database port intentionally not exposed to the LAN |
+| `openbrain-mcp/` | `1.4.0` | MCP server, REST API, ingress dashboard, Telegram capture bot, embedding/backfill workers |
 
-**Node A — Inference & Gateway (Mac M4, 16GB RAM)**
-- **LiteLLM** is the only API surface Node B calls. OpenBrain calls it through the stable tier aliases `knowledge_local_high` (metadata extraction/wiki consolidation) and `embedding` (768-dim local embeddings, 8192-token context) rather than direct model names — the physical model behind each alias can change on Node A without any config edit here. See aiProxy's `CLAUDE.md` for the current alias-to-model mapping.
-- Local model runtimes on Node A sit behind LiteLLM; the MCP server must never call Ollama or MLX runtime endpoints directly, and must address models **only by tier alias, never by concrete model name**. **Enforced at startup** — `assertLiteLLMOnly()` in `src/config.ts` allowlists `embed_model` to `embedding` and `chat_model` / `meta_model` to the local-only families `knowledge_local_{high,med,low}` and `tooling_local_{high,med,low}`, rejects a `litellm_url` on port 11434, and exits rather than booting misconfigured. Extend the allowlist there when aiProxy gains a new alias OpenBrain should use.
+`repository.yaml` makes the repository a Home Assistant OS add-on repository at `https://github.com/rustytek/haOpenBrain`. The design was originally inspired by Nate B. Jones' OB1 project, but the current source and changelogs are authoritative; `openBrainDesign.md` is a historical blueprint, not a description of every implemented detail.
 
-**Node B — Storage & MCP Server (Intel NUC running Home Assistant OS / HAOS)**
-- **PostgreSQL + pgvector**: custom private HAOS add-on — not the community add-on, to limit data exposure. Postgres port is not exposed to the LAN.
-- **MCP Server**: custom private HAOS add-on (Deno/TypeScript, Hono + `@hono/mcp`); connects to the Postgres add-on via its HAOS internal slug hostname, calls back to LiteLLM on Node A for embeddings/metadata extraction. Only the MCP port is exposed to the LAN.
+## Architecture and data flow
 
-HAOS add-ons are single-container and packaged as `config.yaml` + `Dockerfile` in a GitHub repo — not docker-compose. The two add-ons communicate over the HAOS supervisor internal network.
+### Two-node deployment
 
-## Database Schema
+- **Node B — storage and serving (HAOS):** runs the database and MCP add-ons. The add-ons communicate over the HAOS internal network. Only the MCP/API port (`8000/tcp`) is exposed to the LAN; PostgreSQL is internal-only.
+- **Node A — inference gateway:** runs local model runtimes behind LiteLLM. OpenBrain must call LiteLLM only, never Ollama/MLX/etc. directly, and must address models only by approved local tier aliases.
 
-Managed by **migrations**: `openbrain-postgres/init.sql` is the frozen v1 baseline; all changes ship as numbered files in `openbrain-postgres/migrations/`, tracked in `schema_migrations` and applied automatically at add-on startup (existing DBs) or after init (fresh DBs). **Never edit init.sql for a schema change — add a migration.**
+HAOS add-ons are single-container `config.yaml` + `Dockerfile` packages, not docker-compose services. The optional GitHub workflow can prebuild images manually, but neither add-on currently declares a prebuilt `image:`; HAOS builds locally by default.
 
-Primary table `thoughts`:
-- `id`, `content`, `embedding` (vector, **nullable** — NULL = pending backfill), `embedding_model`, `metadata` (JSONB), `content_fingerprint` (SHA-256), `created_at`, `updated_at`
-- Vector dimension: **768** (nomic-embed-text output — column must be declared `vector(768)`); HNSW index (not ivfflat)
-- Metadata JSONB shape: `{ people: string[], action_items: string[], dates_mentioned: string[], topics: string[1-3], type: "observation"|"task"|"idea"|"reference"|"person_note", source?: string, embed_context?: string, doc_fingerprint?: string, pending_metadata?: bool }`
+### Model routing rules (hard requirement)
 
-Supersession columns on `thoughts`: `superseded_by` (FK to the replacing thought, `ON DELETE SET NULL`), `superseded_at`, `superseded_note`. `updated_at` changes only when content or metadata change (not on re-embed or supersession).
+`assertLiteLLMOnly()` in `openbrain-mcp/src/config.ts` runs at startup and refuses misconfiguration:
 
-Other tables: `wiki_pages` (compiled knowledge layer: slug `name`, `title`, `summary`, `content`, `kind`, plus `embedding`/`embedding_model` and `sources` = thought ids it was compiled from, deliberately no FK), `thought_conflicts` (outdated-fact proposals and already-checked pairs), `eval_cases` / `eval_runs` (retrieval test set), `ops_log` (append-only provenance), `app_state` (KV: telegram offset, consolidation and conflict-scan watermarks), `schema_migrations`.
+- `embed_model` must be the LiteLLM alias `embedding` (dimension-locked to the 768-dimensional embedding model behind that alias).
+- `chat_model` and `meta_model` must match `knowledge_local_{high,med,low}` or `tooling_local_{high,med,low}`.
+- A LiteLLM URL pointing at Ollama's direct port is rejected.
+- Direct concrete model names are rejected even if they happen to resolve, because aliases let Node A swap underlying models without editing this add-on.
 
-## MCP Server Tools
+Do not weaken this guard. The brain's content must not be sent to a cloud model by server-side inference paths.
 
-| Tool | Description |
-|------|-------------|
-| `capture_thought` | Text (+ optional `source`) → LiteLLM embedding + metadata → upsert. Offline-tolerant: stores with NULL embedding if Node A is down |
-| `recall` | One-call retrieval for small models: search, then a compact dated bundle of the top pages and notes. No LLM call |
-| `search_thoughts` | RRF hybrid search over thoughts **and wiki pages** via SQL `brain_search()`, with type/person/topic/source/date filters; superseded thoughts excluded by default; degrades to keyword-only when embeddings unavailable |
-| `browse_recent` / `brain_stats` | Chronological listing; counts incl. pending backfill, sources, embedding models |
-| `update_thought` / `delete_thought` | Revise/remove; content change re-embeds; fingerprint collisions reported cleanly |
-| `get_index` / `read_page` / `write_page` / `delete_page` | Karpathy-style wiki layer over `wiki_pages` |
-| `consolidate_brain` | Compiles recent thoughts into entity/topic wiki pages via CHAT_MODEL (bounded per run, watermark in `app_state`) |
-| `brain_audit` | Structural lint: orphan pages, broken `[[wikilinks]]`, stale pages, uncovered topics, pages built on superseded/deleted sources, pending conflict proposals, last eval score |
-| `find_conflicts` / `review_conflicts` / `resolve_conflict` | Outdated-fact proposals: scan (local model judges pairs), list, accept or reject. **Propose-only by design** |
-| `supersede_thought` / `restore_thought` | Mark a thought replaced by a newer one / undo |
-| `add_eval_case` / `list_eval_cases` / `delete_eval_case` / `run_eval` | Retrieval test set: hit@5, hit@10, MRR vs the previous run |
-| `export_brain` | Markdown dump of everything to `/share/openbrain/export` |
+### Capture and embedding flow
 
-`/mcp?profile=lite` serves a seven-tool subset (`LITE_TOOLS` in `src/tools.ts`) for small local models; webTerminal's Brain session uses it.
+1. `capture_thought` / REST `/api/thoughts` / HA `/capture` / Telegram text capture call `captureThought()` in `src/brain.ts`.
+2. `src/chunk.ts` splits larger Markdown at H1-H3 and paragraph boundaries, re-merging up to about 1800 characters and carrying a heading breadcrumb for embedding only.
+3. `src/llm.ts` batches chunk embeddings through LiteLLM and extracts metadata through the configured metadata model. All LiteLLM calls have timeouts.
+4. A SHA-256 fingerprint deduplicates content. Ordinary captures use normalized content only; document mirrors namespace the fingerprint by document path so repeated boilerplate in different files does not collapse them.
+5. Rows are upserted through SQL `upsert_thought()`. If LiteLLM is unavailable, the row is still stored with `embedding NULL` and/or `pending_metadata`.
+6. `src/backfill.ts` runs every 60 seconds in batches of 16, embedding pending/out-of-model-stamp thoughts and wiki pages and re-extracting pending metadata when LiteLLM returns.
 
-HTTP endpoints besides `/mcp`: `/health` (watchdog), `/stats.json` (HA REST sensor), `POST /capture` (HA automations), `POST /jobs/consolidate` (nightly HA automation), `/` (ingress dashboard, only served to the supervisor ingress proxy at 172.30.32.2), and the **LLM-agnostic REST API** under `/api/*` (mirrors all MCP tools; OpenAPI 3.1 spec at `/openapi.json`) — `src/rest.ts`. v1.4.0 also exposes compact graph projection, direct thought reads, and scoped Markdown document-mirror ingestion/deletion for webTerminal cockpit (`src/graphrest.ts`). Document identity is metadata-only; no schema migration was needed.
+Embeddings sent to the model are capped at 6000 characters in `llm.ts`. The database vector type is fixed at `vector(768)`.
 
-## Key Design Requirements
+### Search and recall flow
 
-- **Deduplication**: SHA-256 `content_fingerprint` + `upsert_thought` function — capturing the same content twice updates rather than duplicates
-- **Hybrid search**: Reciprocal Rank Fusion of pgvector cosine ranks and full-text ranks, computed in SQL (`hybrid_search()`)
-- **Offline resilience**: capture must never fail because Node A (Mac, may sleep) is unreachable — store pending, backfill worker embeds later; same worker re-embeds on `embed_model` change (768-dim only)
-- **Markdown-aware chunking**: H1–H3 boundaries, paragraph re-merge up to 1800 chars, sentence-level hard split, heading breadcrumb prepended for embedding only (`src/chunk.ts`)
-- **Supersession is never automatic**: `src/conflicts.ts` only writes proposals to `thought_conflicts`; a thought is hidden from search only when a person accepts one. Measured 2026-11-12 on `dev/synthetic.json` with `tooling_local_high` judging: 7 genuine replacements found, 4 wrong proposals. Don't add auto-accept.
-- **Measure search changes**: `run_eval` before and after. `dev/synthetic.json` + `dev/seed.ts` load an invented corpus into a dev database (never the real brain).
-- **Local models only (owner, 2026-11-12)**: the brain's content must not reach a cloud model. Don't develop against the real brain from a cloud-model session; use a dev database and synthetic notes.
-- **Access key security**: `MCP_ACCESS_KEY` via `?key=` or `x-brain-key`; digest comparison (not timing-observable)
-- **Telegram fail-closed**: bot starts only with token AND non-empty numeric user-ID allowlist; private chats only; silent drop for strangers; long polling (no inbound exposure); never log message bodies
+- `search()` embeds the query when possible and calls SQL `brain_search()`.
+- `brain_search()` performs Reciprocal Rank Fusion over pgvector cosine rank and PostgreSQL full-text rank, across both thoughts and wiki pages, with optional type/person/topic/source/date filters.
+- If query embedding fails, the NULL vector path intentionally degrades to keyword-only search rather than failing.
+- Superseded thoughts are excluded unless `include_superseded` is set.
+- `recall` performs one search and formats a compact dated bundle of up to two wiki pages and six notes; it does not call an LLM.
+- There is currently no cross-encoder/reranking stage; `brain.ts` marks where one would go.
 
-## HAOS Versioning Discipline (required on every change)
+### Wiki, consolidation, and provenance
 
-- Bump `version:` in the affected add-on's `config.yaml` — HA only offers updates when it changes. Keep `VERSION` in `openbrain-mcp/src/config.ts` in sync.
-- Add a `CHANGELOG.md` entry (shown in the HA update dialog).
-- Schema changes → new numbered migration file, never an init.sql edit.
-- Don't bump the Postgres base image major version casually — PGDATA persists; pg17+ needs a planned `pg_upgrade`.
+- `wiki_pages` are compiled synthesis pages with slugs, one-line summaries, markdown bodies, `kind`, embeddings, and `sources` (thought UUIDs). `sources` deliberately has no foreign key so deleted source thoughts remain visible to audits as missing provenance.
+- `consolidate_brain` / `POST /api/consolidate` / `POST /jobs/consolidate` reads up to 200 non-superseded thoughts since the watermark, picks at most 8 mentioned people/topics, and uses the local chat model to create/update pages. At most 30 thoughts are supplied per page.
+- `brain_audit` reports orphan pages, broken wikilinks, stale pages, uncovered frequent topics, pages built from superseded/deleted sources, pending conflicts, last eval score, and pending backfill.
 
-## Key Implementation Notes
+### Supersession and conflict scanning
 
-- **Postgres networking**: No `ports` entry in `openbrain-postgres/config.yaml` — port 5432 is only reachable within the hassio Docker bridge network, never from the LAN.
-- **Postgres host discovery**: `openbrain-mcp/run.sh` queries the HAOS Supervisor API at startup to find the Postgres container IP automatically. If that fails, it reads the `postgres_host` option you set manually in the add-on UI.
-- **Accept header patch**: `src/index.ts` injects `Accept: application/json, text/event-stream` on every MCP request — Claude Desktop omits this header, which breaks `StreamableHTTPTransport`.
-- **Transport per request**: A new `StreamableHTTPTransport` is created per request and `server.connect(transport)` is called each time — this is the correct stateless HTTP pattern for MCP.
-- **MCP server layout**: `src/` modules — `config.ts`, `db.ts` (pool/KV/ops-log, `waitForMigration`), `llm.ts` (timeouts, `embedDocs`/`embedQuery`, `parseJsonReply`), `chunk.ts`, `brain.ts` (capture/search/recall/supersession/stats shared by MCP+Telegram+HTTP), `wiki.ts` (pages, provenance, consolidate, audit), `conflicts.ts`, `evals.ts`, `backfill.ts` (thoughts and pages), `telegram.ts`, `ui.ts`, `tools.ts` (full and lite profiles), `rest.ts`, `index.ts`.
-- **Version coupling**: the MCP server names the migration it needs (`REQUIRED_MIGRATION` in `config.ts`) and waits for it at startup. Bump it when a release depends on a new migration.
-- **Driver gotcha**: deno-postgres returns `float8`/`numeric` columns as strings; wrap in `Number()` before arithmetic or JSON output.
-- **Backups**: postgres add-on `backup_pre` runs `pg_dump` to `/data/backup/openbrain.sql` before every HA backup.
-- **Typecheck**: `deno task check` in `openbrain-mcp/`.
+- Supersession keeps the old row but hides it from default search. `superseded_by` references the replacement `ON DELETE SET NULL`, so deleting the replacement makes the older thought current again.
+- The conflict scanner compares recent thoughts with close older thoughts and asks the local model whether the newer one replaces the older.
+- It is **propose-only by design**: rows go into `thought_conflicts`; only explicit human acceptance through `resolve_conflict` calls `supersedeThought()`. Never add automatic acceptance. On the synthetic corpus the local judge found genuine replacements but also produced wrong proposals.
 
-## Running Locally (for development)
+### v1.4.0 document mirror and graph APIs
 
-Start Postgres with pgvector:
-```
-docker run -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=openbrain -e POSTGRES_USER=openbrain \
-  -v $(pwd)/openbrain-postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql \
-  -p 5432:5432 pgvector/pgvector:pg16
-```
+`src/graphrest.ts` adds cockpit-oriented REST endpoints:
 
-Start the MCP server:
-```
+- `GET /api/thoughts/{id}` — direct read of one thought with metadata and supersession state.
+- `GET /api/graph` — compact node/edge projection over wiki pages and current thoughts. It returns ids, titles, kinds, categories, dates, degrees, provenance edges, and wikilink edges, deliberately not content bodies.
+- `POST /api/ingest/document` — ingest or replace one Markdown document mirror keyed by metadata `source` + `document_path`; stale chunks for that same document are deleted after replacement chunks have been written.
+- `POST /api/ingest/document/delete` — delete that scoped mirror after the source file disappears.
+
+Document identity is metadata-only; no migration was required. These endpoints are not a filesystem watcher — webTerminal or another caller must invoke them.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `openbrain-postgres/config.yaml` | HAOS add-on manifest, currently version `1.2.0` |
+| `openbrain-postgres/Dockerfile` | `pgvector/pgvector:pg16` image with init/migration/backup scripts |
+| `openbrain-postgres/init.sql` | Frozen v1 baseline; runs only on a brand-new PGDATA |
+| `openbrain-postgres/migrations/` | Numbered additive schema migrations `001` through `003` |
+| `openbrain-postgres/run.sh` | Reads options, syncs password on existing DBs, applies migrations, starts Postgres |
+| `openbrain-postgres/apply_migrations.sh` | Idempotent migration runner tracked in `schema_migrations` |
+| `openbrain-postgres/backup_pre.sh` | `pg_dump` to `/data/backup/openbrain.sql` before HA backups |
+| `openbrain-mcp/config.yaml` | HAOS add-on manifest, currently version `1.4.0` |
+| `openbrain-mcp/src/config.ts` | Env parsing, `VERSION`, `REQUIRED_MIGRATION`, model allowlist, key comparison |
+| `openbrain-mcp/src/index.ts` | Hono app, MCP transports, auth, health/stats/capture/jobs/dashboard routes, startup order |
+| `openbrain-mcp/src/rest.ts` | Core `/api/*` REST surface and OpenAPI 3.1 spec |
+| `openbrain-mcp/src/graphrest.ts` | Direct thought read, compact graph, document-mirror ingestion/deletion |
+| `openbrain-mcp/src/tools.ts` | Full and lite MCP tool registration |
+| `openbrain-mcp/src/brain.ts` | Capture/search/recall/supersession/stats shared core |
+| `openbrain-mcp/src/wiki.ts` | Wiki CRUD, consolidation, provenance, audit |
+| `openbrain-mcp/src/conflicts.ts` | Outdated-fact scan/review/resolve logic |
+| `openbrain-mcp/src/evals.ts` | Retrieval eval cases and runs |
+| `openbrain-mcp/src/backfill.ts` | Embedding/metadata/page backfill worker |
+| `openbrain-mcp/src/telegram.ts` | Integrated fail-closed Telegram text bot |
+| `openbrain-mcp/src/llm.ts`, `chunk.ts`, `db.ts`, `ui.ts` | LiteLLM client, chunker, Postgres pool/state/logging, ingress dashboard |
+| `openbrain-mcp/dev/` | Synthetic corpus and seeding helper for disposable dev databases only |
+| `.github/workflows/builder.yml` | Manual optional add-on image build workflow |
+| `nvidia-nim-sync/` | Ancillary LiteLLM operator utility for NVIDIA NIM catalogue sync; not part of the HAOS brain runtime |
+| `openBrainDesign.md`, `userInstructions.md`, `CONNECTING.md`, `docs/` | Historical/operator documentation; verify against source before trusting |
+
+## Database schema and migrations
+
+`init.sql` is the frozen v1 baseline. **Never edit `init.sql` for a schema change.** Add a numbered file in `openbrain-postgres/migrations/`; fresh installs converge through `02-migrations.sh`, while existing databases migrate during `run.sh` startup. Migration failures are logged loudly but Postgres still starts so it remains diagnosable.
+
+Current migration chain:
+
+1. `001_embedding_model_hnsw_rrf.sql` — `embedding_model`, HNSW vector index, pending-row index, `upsert_thought` v2, `hybrid_search()` RRF.
+2. `002_wiki_ops_state.sql` — `wiki_pages`, append-only `ops_log`, durable KV `app_state`.
+3. `003_search_supersession_provenance_eval.sql` — supersession columns, content/metadata-only `updated_at` trigger, wiki embeddings/provenance, `thought_conflicts`, `eval_cases`/`eval_runs`, unified filtered `brain_search()`.
+
+Important tables and fields:
+
+- `thoughts`: UUID `id`, `content`, nullable `embedding vector(768)`, `embedding_model`, JSONB `metadata`, unique `content_fingerprint`, `created_at`, `updated_at`, `superseded_by`, `superseded_at`, `superseded_note`.
+- Thought metadata conventionally includes `people`, `action_items`, `dates_mentioned`, `topics`, `type` (`observation|task|idea|reference|person_note`), `source`, `embed_context`, `doc_fingerprint`, `pending_metadata`; document mirrors add `document_path`, `document_title`, `document_modified_at`, `ingested_at`.
+- `wiki_pages`: slug `name`, `title`, `summary`, `content`, `kind` (`concept|entity|summary|synthesis|overview`), nullable embedding/model, `sources` UUID array.
+- `thought_conflicts`: pending/dismissed/accepted/rejected pairwise judgements.
+- `eval_cases` / `eval_runs`: retrieval test questions and hit@5, hit@10, MRR history.
+- `ops_log`: append-only operation provenance. Logging failure must not break the operation.
+- `app_state`: durable KV such as Telegram offset and consolidation/conflict watermarks.
+- `schema_migrations`: applied migration names.
+
+`REQUIRED_MIGRATION` in `openbrain-mcp/src/config.ts` is currently `003_search_supersession_provenance_eval.sql`. The MCP server waits up to about five minutes for it, then exits so the Supervisor restarts it. Bump this constant when a server release requires a newer migration.
+
+## MCP and HTTP surfaces
+
+### MCP tools
+
+Full profile `/mcp` currently exposes 23 tools:
+
+- Retrieval/capture: `recall`, `capture_thought`, `search_thoughts`, `browse_recent`, `brain_stats`
+- Thought maintenance: `update_thought`, `delete_thought`, `supersede_thought`, `restore_thought`
+- Wiki: `get_index`, `read_page`, `write_page`, `delete_page`, `consolidate_brain`, `brain_audit`
+- Conflict review: `find_conflicts`, `review_conflicts`, `resolve_conflict`
+- Evals: `add_eval_case`, `list_eval_cases`, `delete_eval_case`, `run_eval`
+- Export: `export_brain`
+
+Lite profile `/mcp?profile=lite` exposes exactly seven tools: `recall`, `capture_thought`, `read_page`, `write_page`, `review_conflicts`, `resolve_conflict`, `add_eval_case`.
+
+`src/index.ts` creates a new `StreamableHTTPTransport` per request and injects an `Accept: application/json, text/event-stream` header when clients omit it; both behaviors are deliberate compatibility requirements.
+
+### HTTP routes
+
+Authentication for `/mcp`, `/api/*`, `/stats.json`, `/capture`, and `/jobs/consolidate` is the shared `mcp_access_key`, supplied as `x-brain-key` preferably or `?key=` as a fallback. Keys are compared by digest rather than raw secret comparison. `/health` is intentionally unauthenticated for the Supervisor watchdog. `/openapi.json` is an unauthenticated description of the API shape; it does not authorize calls. `/` is only served to the HA ingress proxy and returns 404 on the ordinary LAN port.
+
+Core REST coverage includes capture, direct read, delete, search, recall, recent, stats, wiki CRUD, consolidate, audit, conflict scan/list/resolve, eval CRUD/run, supersede/restore, graph, and document ingest/delete. It does **not** currently expose REST equivalents of MCP `update_thought` or `export_brain`, despite older broad claims that REST mirrors every tool.
+
+Separate Home Assistant routes:
+
+- `POST /capture` — simple automation capture, source defaults to `ha`.
+- `POST /jobs/consolidate` — consolidation plus conflict scan.
+- `GET /stats.json` — REST-sensor-friendly stats payload.
+
+## Build, run, deployment, and verification commands
+
+### Static verification
+
+```bash
 cd openbrain-mcp
-MCP_ACCESS_KEY=dev LITELLM_URL=http://localhost:4000 POSTGRES_HOST=localhost \
-POSTGRES_DB=openbrain POSTGRES_USER=openbrain POSTGRES_PASSWORD=dev \
+deno task check
+```
+
+There is no automated test suite, lint task, or CI test workflow. Treat typecheck plus careful live/dev verification as the current standard.
+
+### Local disposable development database
+
+Use the real add-on image so both the baseline and migrations are applied:
+
+```bash
+docker build -t openbrain-postgres-dev ./openbrain-postgres
+docker run --rm --name openbrain-dev-db \
+  -e POSTGRES_PASSWORD=dev \
+  -e POSTGRES_DB=openbrain \
+  -e POSTGRES_USER=openbrain \
+  -p 5432:5432 \
+  openbrain-postgres-dev
+```
+
+Do **not** use the older pattern of mounting only `init.sql` into a stock pgvector container for a full server test: that produces a v1 schema without the migrations the current server waits for.
+
+### Local MCP server
+
+```bash
+cd openbrain-mcp
+MCP_ACCESS_KEY=dev \
+LITELLM_URL=http://localhost:4000 \
+POSTGRES_HOST=localhost \
+POSTGRES_DB=openbrain \
+POSTGRES_USER=openbrain \
+POSTGRES_PASSWORD=dev \
 deno task start
 ```
 
-## Reference Project
+LiteLLM does not have to be reachable for the server to boot; capture becomes pending and semantic search degrades until backfill succeeds. Use a real LiteLLM URL when testing embedding/model behavior.
 
-The OB1 setup guide at `https://promptkit.natebjones.com/20260224_uq1_guide_main` and the GitHub repo are the foundation — consult them before implementing anything novel that OB1 may already solve.
+### Synthetic dev corpus
+
+`openbrain-mcp/dev/synthetic.json` is invented test data. `dev/seed.ts` loads it over REST and creates eval cases:
+
+```bash
+cd openbrain-mcp
+deno run --allow-net --allow-read --allow-write dev/seed.ts http://127.0.0.1:8000 dev
+```
+
+Never point this at the production brain. `dev/.ids.json` is generated/ignored and must not be committed.
+
+### HAOS deployment/update discipline
+
+Required on every user-visible add-on change:
+
+1. Bump `version:` in the affected add-on's `config.yaml`; HAOS only offers updates when it changes.
+2. Keep `VERSION` in `openbrain-mcp/src/config.ts` synchronized with the MCP add-on version.
+3. Add a `CHANGELOG.md` entry in the affected add-on.
+4. Add a numbered migration for schema changes; never edit `init.sql` for upgrades.
+5. Bump `REQUIRED_MIGRATION` when the MCP server depends on new schema.
+6. Do not casually upgrade the PostgreSQL base-image major version; persistent PGDATA requires a planned upgrade path.
+
+Install database add-on 1.2.0 before/with MCP server 1.3.0+ because migration 003 is required. The MCP server currently waits for migration 003 at startup.
+
+### Verification checklist for changes
+
+- Run `deno task check` for TypeScript changes.
+- Verify migration SQL in a disposable database, including fresh-init and upgrade paths when possible.
+- Check add-on logs for migration success, Postgres discovery, LiteLLM model list, and startup fatal/warning lines.
+- `curl http://<host>:8000/health` for process health; use an authorized `/api/stats` call for database connectivity.
+- Before/after search changes, run `run_eval` on relevant cases. Do not rely on impressions alone.
+
+## Project conventions and constraints
+
+- **Privacy-first local inference:** do not route brain content to cloud providers through server-side embedding, metadata, consolidation, or conflict-judging paths. Do not add cloud aliases to the allowlist without explicit owner direction.
+- **Cloud-agent development rule:** do not develop against or inspect the real personal brain from a cloud-model session. Use a disposable dev database and synthetic notes. Never copy real memory contents into prompts, tests, docs, logs, commits, issues, or eval fixtures.
+- **No direct model runtime calls:** all inference goes through LiteLLM tier aliases.
+- **No automatic memory hiding:** conflict scanning remains propose-only; human review is mandatory.
+- **Measure retrieval changes:** use eval cases before/after changing search, chunking, prefixes, models, or ranking.
+- **Do not expose PostgreSQL:** `openbrain-postgres/config.yaml` intentionally has no LAN `ports` entry. Keep it that way unless the owner explicitly requests a threat-model change.
+- **Do not expose the MCP/API server raw to the Internet.** It is plaintext HTTP with one shared key. Any tunnel/VPN/reverse-proxy exposure is an operational decision outside this repo and must preserve authentication/TLS.
+- **Prefer header auth.** Query-string keys are supported for compatibility but are easier to leak.
+- **Do not log memory bodies.** Telegram and app logging intentionally avoid message contents. Preserve that property.
+- **Deno Postgres gotcha:** `float8`/`numeric` values can arrive as strings; wrap in `Number()` before arithmetic or returning numeric JSON.
+- **Add-on host discovery:** `openbrain-mcp/run.sh` derives the custom-repository slug prefix from `/addons/self/info` before querying the database add-on IP. Do not hard-code a bare slug; custom repo installs get prefixed slugs.
+- **Document mirrors are scoped:** ingest/delete must only affect rows matching both `source` and `document_path`; never let them delete ordinary captures.
+- **Secrets:** never commit access keys, database passwords, LiteLLM keys, Telegram tokens, exports, backups, personal memory dumps, or `.ids.json`. The HAOS default values are placeholders and must be changed operationally.
+- **Do not commit or push as part of routine edits unless the user explicitly asks.** Git operations are managed centrally in this workspace.
+
+## Operational, privacy, and security notes
+
+- The database contains highly personal memory data. Treat every database dump, export, eval case, search result, and page body as sensitive even when individual facts look mundane.
+- The MCP/API port is exposed on the LAN by design for local clients. There is one shared key, no per-user identity, no roles/scopes, no TLS in the add-on, and no application-level encryption at rest.
+- Anyone or anything given the key can read, write, delete, export, and ingest memories. Rotate it if exposure is suspected.
+- The server-side local-only alias guard does not prevent a connected client from copying retrieved memories to a cloud provider. Client choice is part of the privacy boundary.
+- Traffic between the MCP add-on and LiteLLM is plain HTTP in the normal deployment. Keep it on trusted local infrastructure or secure it externally.
+- PostgreSQL backup output `/data/backup/openbrain.sql` and Markdown exports under `/share/openbrain/export` are sensitive plaintext artifacts.
+- `openbrain-postgres/config.yaml` currently declares `db_password` as plain `str`, not a masked `password` schema type. Be careful with screenshots, backups, and config sharing; changing that is a separate code/config fix, not a documentation edit.
+- Telegram is optional and fail-closed: the bot starts only with both a token and a non-empty numeric user-ID allowlist. It uses outbound long polling, private text chats only, silent drops for strangers, backlog age filtering, rate limiting, and no message-body logs. It ignores non-text messages. Despite local processing, Telegram transport itself is an external cloud service.
+- Older root docs describing voice/photo/document Telegram handling refer to a separate historical Python bot pattern, not the integrated Deno bot currently shipping in the add-on.
+- `nvidia-nim-sync/` registers cloud NVIDIA NIM models in LiteLLM for broader operator use. It is not used by the HAOS brain runtime and does not make those models valid for OpenBrain memory processing.
+
+## Documentation drift warnings
+
+This repository contains older point-in-time operator notes. Do not treat them as authoritative without checking source:
+
+- `userInstructions.md` is largely v1.0-era: wrong repository URL, old six-tool list, stale install instructions, and a separate Python Telegram bot design that does not match the integrated text-only bot.
+- `docs/nodeA-mac-setup.md` and `docs/nodeB-haos-setup.md` contain personal exact network details, stale versions/configuration, and old operational statements. Do not copy exact addresses or credentials-shaped examples into public-facing docs.
+- `CONNECTING.md` is conceptually useful but has drifted: it predates v1.4.0 cockpit endpoints and incorrectly suggests direct model names remain acceptable. The startup allowlist in `src/config.ts` is authoritative.
+- `openBrainDesign.md` is the original blueprint and even contains an obsolete note about using a community Postgres add-on; the implemented design uses two custom add-ons.
+
+When updating those files is not in scope, do not repeat their stale claims in `README.md` or this file.
+
+## Quick reference for common agent tasks
+
+| Task | Start here |
+|---|---|
+| Change capture/search behavior | `openbrain-mcp/src/brain.ts`, `chunk.ts`, `llm.ts`; measure with `run_eval` |
+| Change REST API | `openbrain-mcp/src/rest.ts` and `graphrest.ts`; update OpenAPI spec in the same file |
+| Change MCP tools | `openbrain-mcp/src/tools.ts`; keep lite profile intentionally small |
+| Change schema | new file in `openbrain-postgres/migrations/`; update changelogs/version/required migration as applicable |
+| Change wiki consolidation/audit | `openbrain-mcp/src/wiki.ts` |
+| Change conflict scanning | `openbrain-mcp/src/conflicts.ts`; preserve propose-only behavior |
+| Change backfill | `openbrain-mcp/src/backfill.ts` |
+| Change HAOS packaging | add-on `config.yaml`, `Dockerfile`, `run.sh`; follow versioning discipline |
+| Verify implementation truth | source + add-on changelogs, not historical root notes |
